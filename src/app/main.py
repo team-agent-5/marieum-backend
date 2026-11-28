@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -13,6 +15,8 @@ from app.agent.streaming.router import router as streaming_router
 from app.api import auth, patient, phrase
 from app.config import settings
 from app.errors import install as install_error_handlers
+from app.listen import router as listen_router
+from app.listen import store as listen_store
 from app.middleware import ServerVersionMiddleware, TraceIdMiddleware
 from app.schemas import HealthzResponse
 
@@ -47,8 +51,15 @@ async def lifespan(app: FastAPI):
             catalog[r.id] = {"text": r.text, "embedding": list(r.embedding) if r.embedding is not None else None}
     app.state.catalog_embeddings = catalog
     log.info("Catalog cache loaded: %d phrases", len(catalog))
+    # 3. Listen cleanup background task (grace expiry, TTL expiry).
+    app.state.listen_cleanup_task = await listen_store.start_cleanup_task()
     yield
     log.info("Shutting down.")
+    task = getattr(app.state, "listen_cleanup_task", None)
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
 
 # ────────── FastAPI 앱 ──────────
@@ -185,6 +196,7 @@ app.include_router(auth.router)
 app.include_router(patient.router)
 app.include_router(phrase.router)
 app.include_router(streaming_router)
+app.include_router(listen_router.router)
 
 
 # ────────── System ──────────
